@@ -97,25 +97,48 @@ class Goes:
         return [self.get(k, dry_run) for keys in scans.values() for k in keys]
 
 
-def migrate(old_dir, root, copy=False, dry_run=False) -> pd.DataFrame:
-    """Move (or copy) a v0.3 cache (G16_C13_YYYYmmddHHMM_C.nc, any folders) into the bucket layout under root, each file under the name
-    its ``dataset_name`` attribute gives. Files without one are left where they are and listed."""
+def _dataset_name(path: str):
+    """(path, the product's dataset_name attribute or "", an error or "")."""
     import netCDF4
-    rows = []
-    for f in sorted(Path(old_dir).rglob("G[0-9][0-9]_C[0-9][0-9]_*.nc")):
-        try:
-            with netCDF4.Dataset(str(f)) as d:
-                name = str(d.getncattr("dataset_name")) if "dataset_name" in d.ncattrs() else ""
-        except OSError as e:
-            rows.append(dict(old=str(f), new="", action=f"unreadable: {e}")); continue
-        p = parse(name)
-        if p is None:
-            rows.append(dict(old=str(f), new="", action="no dataset_name: left in place")); continue
-        new = Path(root) / LAYOUT.format(sat=p["sat"], product=p["product"], sector=p["sector"], hour=p["start"]) / (name if name.endswith(".nc") else name + ".nc")
-        if new.exists():
-            rows.append(dict(old=str(f), new=str(new), action="already there")); continue
-        if not dry_run:
-            new.parent.mkdir(parents=True, exist_ok=True)
-            (shutil.copy2 if copy else shutil.move)(str(f), str(new))
-        rows.append(dict(old=str(f), new=str(new), action="copied" if copy else "moved"))
+    try:
+        with netCDF4.Dataset(path) as d:
+            return path, (str(d.getncattr("dataset_name")) if "dataset_name" in d.ncattrs() else ""), ""
+    except Exception as e:                                                  # noqa: BLE001
+        return path, "", f"{type(e).__name__}: {e}"
+
+
+def migrate(old_dir, root, copy=False, dry_run=False, link=False, workers=8, limit=None, log=print) -> pd.DataFrame:
+    """Put a v0.3 cache (G16_C13_YYYYmmddHHMM_C.nc, any folders) into the bucket layout under root, each file under the name its
+    ``dataset_name`` attribute gives: moved, copied (copy) or hard-linked (link: both layouts then name the same data, at no cost in
+    disk; old_dir and root must be on one volume). Files without a dataset_name are left where they are and listed.
+
+    Every file's header is read to learn its name (``workers`` processes); progress is logged. limit: only the first that many files."""
+    import time
+    from concurrent.futures import ProcessPoolExecutor
+    t0 = time.time()
+    log(f"listing {old_dir} ...")
+    files = sorted(str(f) for f in Path(old_dir).rglob("G[0-9][0-9]_C[0-9][0-9]_*.nc") if not f.name.startswith("._"))[:limit]
+    log(f"{len(files)} v0.3 files found in {time.time() - t0:.0f} s; reading their headers with {workers} processes")
+    action = "linked" if link else ("copied" if copy else "moved")
+    put = os.link if link else (shutil.copy2 if copy else shutil.move)
+    rows, t1 = [], time.time()
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for i, (f, name, err) in enumerate(pool.map(_dataset_name, files, chunksize=16), 1):
+            p = parse(name)
+            if err:
+                rows.append(dict(old=f, new="", action=f"unreadable: {err[:120]}"))
+            elif p is None:
+                rows.append(dict(old=f, new="", action="no dataset_name: left in place"))
+            else:
+                new = Path(root) / LAYOUT.format(sat=p["sat"], product=p["product"], sector=p["sector"], hour=p["start"]) / (name if name.endswith(".nc") else name + ".nc")
+                if new.exists():
+                    rows.append(dict(old=f, new=str(new), action="already there"))
+                else:
+                    if not dry_run:
+                        new.parent.mkdir(parents=True, exist_ok=True)
+                        put(f, str(new))
+                    rows.append(dict(old=f, new=str(new), action=("would be " if dry_run else "") + action))
+            if i % 500 == 0 or i == len(files):
+                rate = i / max(time.time() - t1, 1e-9)
+                log(f"[{i}/{len(files)}] {rate:.0f} files/s, ~{(len(files) - i) / max(rate, 1e-9) / 60:.1f} min left")
     return pd.DataFrame(rows, columns=["old", "new", "action"])
