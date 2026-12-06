@@ -147,7 +147,7 @@ def migrate(old_dir, root, copy=False, dry_run=False, link=False, workers=8, lim
     log(f"{len(files)} v0.3 files found in {time.time() - t0:.0f} s; reading their headers with {workers} processes")
     action = "linked" if link else ("copied" if copy else "moved")
     put = os.link if link else (shutil.copy2 if copy else shutil.move)
-    rows, t1 = [], time.time()
+    rows, placed, t1 = [], set(), time.time()
     with ProcessPoolExecutor(max_workers=workers) as pool:
         for i, (f, name, how) in enumerate(pool.map(_dataset_name, files, chunksize=16), 1):
             p = parse(name)
@@ -155,12 +155,19 @@ def migrate(old_dir, root, copy=False, dry_run=False, link=False, workers=8, lim
                 rows.append(dict(old=f, new="", action=f"left in place: {how}"))
             else:
                 new = Path(root) / LAYOUT.format(sat=p["sat"], product=p["product"], sector=p["sector"], hour=p["start"]) / (name if name.endswith(".nc") else name + ".nc")
-                if new.exists():
-                    rows.append(dict(old=f, new=str(new), action="already there"))
+                if new.exists() or str(new) in placed:
+                    rows.append(dict(old=f, new=str(new), action="already there (the same scan under another old name)" if str(new) in placed else "already there"))
                 else:
                     if not dry_run:
                         new.parent.mkdir(parents=True, exist_ok=True)
-                        put(f, str(new))
+                        try:
+                            put(f, str(new))
+                        except OSError as e:
+                            if link:
+                                raise RuntimeError(f"cannot hard-link {f} -> {new}: {e}. The volume may not support hard links (exFAT does "
+                                                   f"not), or the two folders are on different volumes; use --copy, or move without --link") from e
+                            raise
+                    placed.add(str(new))
                     rows.append(dict(old=f, new=str(new), action=("would be " if dry_run else "") + action + ("" if how == "dataset_name" else f" ({how})")))
             if i % 500 == 0 or i == len(files):
                 rate = i / max(time.time() - t1, 1e-9)
