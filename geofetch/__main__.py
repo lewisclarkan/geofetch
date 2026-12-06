@@ -13,12 +13,19 @@ def main(argv=None) -> int:
     if argv and argv[0] == "migrate":
         a = argparse.ArgumentParser(prog="geofetch migrate", description="move a v0.3 GOES cache into NOAA's bucket layout")
         a.add_argument("old"); a.add_argument("--goes", default=os.environ.get("CONTRAILSTEREO_GOES"))
-        a.add_argument("--copy", action="store_true"); a.add_argument("--dry-run", action="store_true")
+        a.add_argument("--copy", action="store_true", help="copy instead of moving")
+        a.add_argument("--link", action="store_true", help="hard-link instead of moving: the old names keep working, no extra disk")
+        a.add_argument("--dry-run", action="store_true", help="change nothing; write what would happen to --report")
+        a.add_argument("--workers", type=int, default=8); a.add_argument("--limit", type=int, default=None, help="only the first N files")
+        a.add_argument("--report", default="geofetch_migrate.csv", help="one row per file: old, new, action")
         o = a.parse_args(argv[1:])
         if not o.goes:
             a.error("--goes (or CONTRAILSTEREO_GOES) is needed")
-        R = migrate(o.old, o.goes, o.copy, o.dry_run)
-        print(R.action.value_counts().to_string() if len(R) else "no v0.3 files found")
+        if o.copy and o.link:
+            a.error("--copy or --link, not both")
+        R = migrate(o.old, o.goes, o.copy, o.dry_run, o.link, o.workers, o.limit)
+        R.to_csv(o.report, index=False)
+        print(R.action.value_counts().to_string() if len(R) else "no v0.3 files found"); print(f"report: {o.report}")
         return 0
     a = argparse.ArgumentParser(prog="geofetch", description="download the GOES / MTG imagery of a fetch list")
     a.add_argument("csv"); a.add_argument("--goes", default=os.environ.get("CONTRAILSTEREO_GOES"))
