@@ -13,6 +13,7 @@ import re
 import shutil
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 log = logging.getLogger("geofetch")
@@ -97,14 +98,39 @@ class Goes:
         return [self.get(k, dry_run) for keys in scans.values() for k in keys]
 
 
+def _text(v) -> str:
+    """A string from an attribute or a variable's value (str, bytes, a char array, or an array holding one of them)."""
+    import netCDF4
+    a = np.asarray(v)
+    if a.dtype.kind == "S" and a.ndim >= 1 and a.dtype.itemsize == 1:
+        a = np.asarray(netCDF4.chartostring(a))
+    x = a.ravel()[0] if a.size else ""
+    return x.decode(errors="replace").strip() if isinstance(x, (bytes, np.bytes_)) else str(x).strip()
+
+
 def _dataset_name(path: str):
-    """(path, the product's dataset_name attribute or "", an error or "")."""
+    """(path, the product's NOAA name, how it was found or why not). The name is the dataset_name attribute or variable (goes2go
+    stores the per-file attributes as variables); failing that it is rebuilt from the coverage times and the v0.3 file name."""
     import netCDF4
     try:
         with netCDF4.Dataset(path) as d:
-            return path, (str(d.getncattr("dataset_name")) if "dataset_name" in d.ncattrs() else ""), ""
+            d.set_auto_mask(False)
+            get = lambda k: _text(d.getncattr(k)) if k in d.ncattrs() else (_text(d.variables[k][...]) if k in d.variables else "")   # noqa: E731
+            name = get("dataset_name")
+            if parse(name):
+                return path, name, "dataset_name"
+            t0, t1 = get("time_coverage_start"), get("time_coverage_end")
+            m = re.match(r"G(\d\d)_C(\d\d)_\d{12}(?:_([CF]))?\.nc$", Path(path).name)
+            sector = (m.group(3) if m else "") or get("cstereo_domain")
+            if m and t0 and t1 and sector in ("C", "F"):
+                mode = re.search(r"Mode\s*(\d)", get("timeline_id"))
+                st = lambda t: (lambda q: f"{q:%Y%j%H%M%S}{q.microsecond // 100000}")(pd.Timestamp(t).tz_localize(None))                # noqa: E731
+                return path, (f"OR_ABI-L2-CMIP{sector}-M{mode.group(1) if mode else 6}C{m.group(2)}_G{m.group(1)}_s{st(t0)}_e{st(t1)}"
+                              f"_c{st(t1)}.nc"), "rebuilt from the coverage times"
+            seen = sorted(k for k in list(d.ncattrs()) + list(d.variables) if any(w in k.lower() for w in ("name", "time", "id", "domain")))
+            return path, "", f"no dataset_name or coverage times (has: {', '.join(seen)[:160]})"
     except Exception as e:                                                  # noqa: BLE001
-        return path, "", f"{type(e).__name__}: {e}"
+        return path, "", f"unreadable: {type(e).__name__}: {str(e)[:120]}"
 
 
 def migrate(old_dir, root, copy=False, dry_run=False, link=False, workers=8, limit=None, log=print) -> pd.DataFrame:
@@ -123,12 +149,10 @@ def migrate(old_dir, root, copy=False, dry_run=False, link=False, workers=8, lim
     put = os.link if link else (shutil.copy2 if copy else shutil.move)
     rows, t1 = [], time.time()
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        for i, (f, name, err) in enumerate(pool.map(_dataset_name, files, chunksize=16), 1):
+        for i, (f, name, how) in enumerate(pool.map(_dataset_name, files, chunksize=16), 1):
             p = parse(name)
-            if err:
-                rows.append(dict(old=f, new="", action=f"unreadable: {err[:120]}"))
-            elif p is None:
-                rows.append(dict(old=f, new="", action="no dataset_name: left in place"))
+            if p is None:
+                rows.append(dict(old=f, new="", action=f"left in place: {how}"))
             else:
                 new = Path(root) / LAYOUT.format(sat=p["sat"], product=p["product"], sector=p["sector"], hour=p["start"]) / (name if name.endswith(".nc") else name + ".nc")
                 if new.exists():
@@ -137,7 +161,7 @@ def migrate(old_dir, root, copy=False, dry_run=False, link=False, workers=8, lim
                     if not dry_run:
                         new.parent.mkdir(parents=True, exist_ok=True)
                         put(f, str(new))
-                    rows.append(dict(old=f, new=str(new), action=("would be " if dry_run else "") + action))
+                    rows.append(dict(old=f, new=str(new), action=("would be " if dry_run else "") + action + ("" if how == "dataset_name" else f" ({how})")))
             if i % 500 == 0 or i == len(files):
                 rate = i / max(time.time() - t1, 1e-9)
                 log(f"[{i}/{len(files)}] {rate:.0f} files/s, ~{(len(files) - i) / max(rate, 1e-9) / 60:.1f} min left")
